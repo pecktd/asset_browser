@@ -3,8 +3,7 @@ from pathlib import Path
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-import maya.cmds as mc
-
+from asset_browser.host import IN_MAYA, mc
 from asset_browser.models import WorkFile
 from asset_browser.utils import (
     copy_folder,
@@ -28,14 +27,14 @@ from asset_browser.widgets import (
 class AssetBrowser(QtWidgets.QMainWindow):
     window = None
 
-    def __init__(self, parent):
+    def __init__(self, parent=None):
         super().__init__(parent)
 
         self.selected_path: Path
         self.prefs: dict = load_prefs()
 
         self.setObjectName("AssetBrowser")
-        self.setWindowTitle("AssetBrowser")
+        self.setWindowTitle("AssetBrowser" if IN_MAYA else "AssetBrowser (standalone)")
         self.resize(1100, 700)
 
         self._setup_ui()
@@ -77,6 +76,11 @@ class AssetBrowser(QtWidgets.QMainWindow):
         self._setup_browser_columns()
         self._setup_tool_bar()
         self._rebuild_menu_bar()
+
+        if not IN_MAYA:
+            for but in (self.save_but, self.launch_workspace_but):
+                but.setEnabled(False)
+                but.setToolTip("Only available inside Maya.")
 
     def _setup_browser_columns(self):
         # Project column
@@ -183,11 +187,12 @@ class AssetBrowser(QtWidgets.QMainWindow):
         self.menu_bar.clear()
         self.file_menu = self.menu_bar.addMenu("&File")
 
-        def add_action(label, handler, shortcut=None):
+        def add_action(label, handler, shortcut=None, maya_only=False):
             act = QtWidgets.QAction(label, self)
             if shortcut:
                 act.setShortcut(QtGui.QKeySequence(shortcut))
             act.triggered.connect(handler)
+            act.setEnabled(IN_MAYA or not maya_only)
             self.file_menu.addAction(act)
 
         add_action("&Open Folder", self._open_folder_triggered)
@@ -195,12 +200,12 @@ class AssetBrowser(QtWidgets.QMainWindow):
         add_action("Copy path to clipboard", self._copy_path_clicked)
         add_action("Copy stem to clipboard", self._copy_stem_clicked)
         self.file_menu.addSeparator()
-        add_action("&Save", self._save_clicked)
+        add_action("&Save", self._save_clicked, maya_only=True)
         add_action("&Open File", self._open_file_triggered)
         self.file_menu.addSeparator()
-        add_action("&Import", self._import_triggered, "Ctrl+I")
-        add_action("&Create Reference...", self._ref_triggered, "Ctrl+R")
-        add_action("Open &Workspace", self._open_workspace_triggered, "Ctrl+Shift+O")
+        add_action("&Import", self._import_triggered, "Ctrl+I", maya_only=True)
+        add_action("&Create Reference...", self._ref_triggered, "Ctrl+R", maya_only=True)
+        add_action("Open &Workspace", self._open_workspace_triggered, "Ctrl+Shift+O", maya_only=True)
         self.file_menu.addSeparator()
         add_action("&Settings...", self._open_settings_triggered)
 
@@ -237,7 +242,8 @@ class AssetBrowser(QtWidgets.QMainWindow):
         self.project_widget.pop_folders()
 
         # Prefer the open scene's location; fall back to the last session on exit.
-        if not self._restore_selection_from_scene(get_maya_scene_path()):
+        scene_path = get_maya_scene_path()
+        if not (scene_path and self._restore_selection_from_scene(scene_path)):
             self._restore_session_state()
 
         self.user_le.line_edit.setText(current_user())
@@ -378,31 +384,20 @@ class AssetBrowser(QtWidgets.QMainWindow):
         title = "Create Workspace"
         dest_root = self.workspace_widget.path
         if not isinstance(dest_root, Path) or not dest_root.exists():
-            mc.confirmDialog(title=title, message="Select a variant first.", button=["OK"])
+            self._info(title, "Select a variant first.")
             return
 
         template_src = self._pick_workspace_template(title)
         if template_src is False:  # a template picker was shown but cancelled
             return
 
-        result = mc.promptDialog(
-            title=title,
-            message="Workspace name:",
-            button=["Create", "Cancel"],
-            defaultButton="Create",
-            cancelButton="Cancel",
-            dismissString="Cancel",
-        )
-        if result != "Create":
-            return
-
-        name = mc.promptDialog(q=True, text=True).strip()
+        name = self._prompt_name(title, "Workspace name:")
         if not name:
             return
 
         dest = dest_root / name
         if dest.exists():
-            mc.confirmDialog(title=title, message=f"'{name}' already exists.", button=["OK"])
+            self._info(title, f"'{name}' already exists.")
             return
 
         if template_src:
@@ -444,31 +439,16 @@ class AssetBrowser(QtWidgets.QMainWindow):
         """Prompt for a name and create ``<widget.path>/<name>/<*subfolders>``."""
         base = widget.path
         if not isinstance(base, Path) or not base.exists():
-            mc.confirmDialog(title=title, message="Select a parent item first.", button=["OK"])
+            self._info(title, "Select a parent item first.")
             return
 
-        result = mc.promptDialog(
-            title=title,
-            message=message,
-            button=["Create", "Cancel"],
-            defaultButton="Create",
-            cancelButton="Cancel",
-            dismissString="Cancel",
-        )
-        if result != "Create":
-            return
-
-        name = mc.promptDialog(q=True, text=True).strip()
+        name = self._prompt_name(title, message)
         if not name:
             return
 
         new_path = base / name
         if new_path.exists():
-            mc.confirmDialog(
-                title=title,
-                message=f"'{name}' already exists.",
-                button=["OK"],
-            )
+            self._info(title, f"'{name}' already exists.")
             return
 
         new_path.joinpath(*subfolders).mkdir(parents=True)
@@ -565,10 +545,14 @@ class AssetBrowser(QtWidgets.QMainWindow):
         open_folder(self.selected_path)
 
     def _import_triggered(self):
+        if not self._require_maya("Import"):
+            return
         if self._confirm("Import:", self.selected_path):
             mc.file(self.selected_path, i=True)
 
     def _ref_triggered(self):
+        if not self._require_maya("Create Reference"):
+            return
         if self._confirm("Create Reference:", self.selected_path):
             mc.file(self.selected_path, r=True, ns=self.selected_path.stem)
 
@@ -578,6 +562,10 @@ class AssetBrowser(QtWidgets.QMainWindow):
         Imported lazily so the browser still loads in environments where the selected UI
         (``pkrig3_ui`` at home / ``megarig_ui`` at the office) is not installed.
         """
+        # The workspace UIs import maya.cmds at module level, so they need a Maya session.
+        if not self._require_maya("Open Workspace"):
+            return
+
         ui_choice = self.prefs.get("workspace_ui", "pkrig3")
         try:
             if ui_choice == "megarig":
@@ -585,10 +573,9 @@ class AssetBrowser(QtWidgets.QMainWindow):
             else:
                 from pkrig3_ui import run_workspace
         except ImportError:
-            mc.confirmDialog(
-                title="Open Workspace",
-                message=f"The '{ui_choice}' workspace UI is not available in this environment.",
-                button=["OK"],
+            self._info(
+                "Open Workspace",
+                f"The '{ui_choice}' workspace UI is not available in this environment.",
             )
             return
 
@@ -602,41 +589,52 @@ class AssetBrowser(QtWidgets.QMainWindow):
             self.prefs = dialog.get_prefs()
             save_prefs(self.prefs)
 
-    @staticmethod
-    def _confirm(title: str, message) -> bool:
-        result = mc.confirmDialog(
-            title=title,
-            message=message,
-            button=["Yes", "No"],
-            defaultButton="No",
-            cancelButton="No",
-            dismissString="No",
-        )
-        return result == "Yes"
+    # ------- Dialogs (Qt, so they work both inside Maya and standalone) -------
+
+    def _confirm(self, title: str, message) -> bool:
+        box = QtWidgets.QMessageBox
+        result = box.question(self, title, str(message), box.Yes | box.No, box.No)
+        return result == box.Yes
+
+    def _info(self, title: str, message) -> None:
+        QtWidgets.QMessageBox.information(self, title, str(message))
+
+    def _prompt_name(self, title: str, message: str) -> str:
+        """Ask for a name; returns the stripped text, or "" if cancelled/empty."""
+        name, ok = QtWidgets.QInputDialog.getText(self, title, message)
+        return name.strip() if ok else ""
+
+    def _require_maya(self, action: str) -> bool:
+        if IN_MAYA:
+            return True
+        self._info(action, f"{action} is only available inside Maya.")
+        return False
 
     # ------- Save / open -------
 
     def save_warning(self):
+        if not IN_MAYA:
+            return True
         if not mc.file(q=True, mf=True):
             return True
 
-        result = mc.confirmDialog(
-            title="Warning: Scene Not Saved",
-            message="Save changes?",
-            button=["Save", "Don't Save", "Cancel"],
-            defaultButton="Cancel",
-            cancelButton="Cancel",
-            dismissString="Cancel",
+        box = QtWidgets.QMessageBox
+        result = box.warning(
+            self,
+            "Warning: Scene Not Saved",
+            "Save changes?",
+            box.Save | box.Discard | box.Cancel,
+            box.Cancel,
         )
 
-        if result == "Save":
+        if result == box.Save:
             mc.file(s=True, f=True, type="mayaAscii")
             return True
-        if result == "Don't Save":
-            return True
-        return False
+        return result == box.Discard
 
     def _save_clicked(self):
+        if not self._require_maya("Save"):
+            return
         cwd = self.file_widget.path
         file = "{p}_{a}_{v}_{s}_{u}_{pt}.v{mv:03d}_{sv:02d}.ma".format(
             p=self.project_widget.get_selected(),
@@ -656,5 +654,9 @@ class AssetBrowser(QtWidgets.QMainWindow):
             self.file_widget.pop_files()
 
     def _open_scene(self, scene_path):
+        if not IN_MAYA:
+            # Standalone: hand the scene to the OS, which opens it in the associated Maya.
+            open_folder(Path(scene_path))
+            return
         if self.save_warning():
             mc.file(str(scene_path), o=True, f=True)

@@ -6,23 +6,31 @@ import subprocess
 import sys
 from pathlib import Path
 
-import maya.cmds as mc
-
+from asset_browser.host import IN_MAYA, mc
 from asset_browser.models import WorkFile
 
+# Prefs/session live in JSON files so they are shared between Maya and standalone runs.
+# Older versions stored them in Maya optionVars; those are migrated on first load in Maya.
 _SESSION_OPTION_VAR = "assetBrowserLastSession"
 _PREFS_OPTION_VAR = "assetBrowserPrefs"
 
+_CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "asset_browser"
+_SESSION_FILE = _CONFIG_DIR / "session.json"
+_PREFS_FILE = _CONFIG_DIR / "prefs.json"
 
-def get_maya_scene_path() -> Path:
-    """Returns the current Maya scene file path as a Path object."""
+
+def get_maya_scene_path() -> Path | None:
+    """Returns the current Maya scene file path, or None when there is none / not in Maya."""
+    if not IN_MAYA:
+        return None
+
     scene_path_str = mc.file(q=True, sn=True)
     if not scene_path_str:
         location_list = mc.file(q=True, l=True)
         if location_list:
             scene_path_str = location_list[0]
 
-    return Path(scene_path_str)
+    return Path(scene_path_str) if scene_path_str else None
 
 
 def group_files(folder_path: Path) -> dict[str, dict[str, str] | list[str]]:
@@ -56,34 +64,46 @@ def current_user() -> str:
     return getpass.getuser()
 
 
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _read_json(path: Path, legacy_option_var: str) -> dict:
+    """Read a JSON dict from ``path``, migrating from a Maya optionVar if the file is missing."""
+    text = None
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+    elif IN_MAYA and mc.optionVar(exists=legacy_option_var):
+        text = mc.optionVar(q=legacy_option_var)
+
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def save_session_state(state: dict) -> None:
-    """Persist the browser's last column selection across Maya sessions."""
-    mc.optionVar(sv=(_SESSION_OPTION_VAR, json.dumps(state)))
+    """Persist the browser's last column selection across sessions."""
+    _write_json(_SESSION_FILE, state)
 
 
 def load_session_state() -> dict:
     """Return the browser's last persisted column selection, or an empty dict."""
-    if not mc.optionVar(exists=_SESSION_OPTION_VAR):
-        return {}
-    try:
-        return json.loads(mc.optionVar(q=_SESSION_OPTION_VAR))
-    except (ValueError, TypeError):
-        return {}
+    return _read_json(_SESSION_FILE, _SESSION_OPTION_VAR)
 
 
 def save_prefs(prefs: dict) -> None:
-    """Persist the browser's user preferences across Maya sessions."""
-    mc.optionVar(sv=(_PREFS_OPTION_VAR, json.dumps(prefs)))
+    """Persist the browser's user preferences across sessions."""
+    _write_json(_PREFS_FILE, prefs)
 
 
 def load_prefs() -> dict:
     """Return the browser's persisted user preferences, or an empty dict."""
-    if not mc.optionVar(exists=_PREFS_OPTION_VAR):
-        return {}
-    try:
-        return json.loads(mc.optionVar(q=_PREFS_OPTION_VAR))
-    except (ValueError, TypeError):
-        return {}
+    return _read_json(_PREFS_FILE, _PREFS_OPTION_VAR)
 
 
 def copy_folder(src: Path, dst: Path) -> None:
@@ -92,7 +112,7 @@ def copy_folder(src: Path, dst: Path) -> None:
 
 
 def open_folder(path: Path) -> None:
-    """Open a folder in the OS file manager, cross-platform."""
+    """Open a folder (or file, with its associated app) via the OS, cross-platform."""
     if sys.platform == "win32":
         os.startfile(str(path))
     elif sys.platform == "darwin":
