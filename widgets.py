@@ -1,3 +1,5 @@
+import os
+
 from qtpy import QtCore, QtWidgets
 
 from asset_browser.utils import group_files
@@ -170,7 +172,7 @@ class ListItemWidget(QtWidgets.QWidget):
     def pop_folders(self):
         self.list.clear()
         folder_names = [
-            f.stem for f in self.path.iterdir() if f.is_dir() and not f.name.startswith(".")
+            f.name for f in self.path.iterdir() if f.is_dir() and not f.name.startswith(".")
         ]
         if folder_names:
             self.add_items(sorted(folder_names))
@@ -195,12 +197,23 @@ class ListItemWidget(QtWidgets.QWidget):
             self.add_items(sorted(files["error"]))
             self.add_separator()
 
-    def get_selected(self) -> str:
-        if self.list.currentItem():
-            return self.list.currentItem().name
+    def reset(self):
+        """Empty the list and forget its folder, so nothing can act on a stale location."""
+        self.path = ""
+        # clear() signals while the old selection is still readable; don't let handlers see it.
+        blocker = QtCore.QSignalBlocker(self.list)
+        self.list.clear()
+        blocker.unblock()
+
+    def get_selected(self) -> str | None:
+        # Not currentItem(): Qt can make an item current on focus without selecting it.
+        for item in self.list.selectedItems():
+            return item.name
         return None
 
-    def select_by_name(self, name: str):
+    def select_by_name(self, name: str) -> bool:
+        """Select the item called ``name``. Returns False if the list has no such item."""
+        name = os.path.normcase(str(name))
         for i in range(self.list.count()):
             current_item = self.list.item(i)
 
@@ -208,8 +221,11 @@ class ListItemWidget(QtWidgets.QWidget):
                 continue
 
             current_item: ListWidgetItem
-            if current_item.name == str(name):
+            if os.path.normcase(current_item.name) == name:
                 self.list.setCurrentRow(i)
+                self.list.scrollToItem(current_item)
+                return True
+        return False
 
 
 class TypeToFilterListWidget(ListItemWidget):
@@ -290,7 +306,7 @@ class TypeToFilterListWidget(ListItemWidget):
 
     def _update_query_label(self):
         if self._filter_text:
-            self.query_label.setText(f"\U0001F50D  {self._filter_text}")
+            self.query_label.setText(f"\U0001f50d  {self._filter_text}")
             self.query_label.setVisible(True)
         else:
             self.query_label.clear()

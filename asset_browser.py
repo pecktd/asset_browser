@@ -30,7 +30,7 @@ class AssetBrowser(QtWidgets.QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.selected_path: Path
+        self.selected_path = Path(os.getenv("PROJ_ROOT"))
         self.prefs: dict = load_prefs()
 
         self.setObjectName("AssetBrowser")
@@ -205,7 +205,9 @@ class AssetBrowser(QtWidgets.QMainWindow):
         self.file_menu.addSeparator()
         add_action("&Import", self._import_triggered, "Ctrl+I", maya_only=True)
         add_action("&Create Reference...", self._ref_triggered, "Ctrl+R", maya_only=True)
-        add_action("Open &Workspace", self._open_workspace_triggered, "Ctrl+Shift+O", maya_only=True)
+        add_action(
+            "Open &Workspace", self._open_workspace_triggered, "Ctrl+Shift+O", maya_only=True
+        )
         self.file_menu.addSeparator()
         add_action("&Settings...", self._open_settings_triggered)
 
@@ -214,16 +216,23 @@ class AssetBrowser(QtWidgets.QMainWindow):
             list_widget.itemClicked.connect(handler)
             list_widget.itemSelectionChanged.connect(handler)
 
-        on_click_or_select(self.project_widget.list, self._project_clicked)
-        on_click_or_select(self.asset_widget.list, self._asset_clicked)
-        on_click_or_select(self.step_widget.list, self._step_clicked)
-        on_click_or_select(self.variant_widget.list, self._variant_clicked)
-        on_click_or_select(self.workspace_widget.list, self._workspace_clicked)
+        for widget, handler in (
+            (self.project_widget, self._project_clicked),
+            (self.asset_widget, self._asset_clicked),
+            (self.step_widget, self._step_clicked),
+            (self.variant_widget, self._variant_clicked),
+            (self.workspace_widget, self._workspace_clicked),
+        ):
+            widget.list.itemSelectionChanged.connect(handler)
+            widget.list.itemClicked.connect(lambda _item, h=handler: self._refresh_columns(h))
+
         on_click_or_select(self.file_widget.list, self._file_clicked)
         on_click_or_select(self.rigging_component_widget.list, self._rigging_component_file_clicked)
 
-        self.file_widget.list.itemDoubleClicked.connect(self._file_double_clicked)
-        self.rigging_component_widget.list.itemDoubleClicked.connect(self._file_double_clicked)
+        for widget in (self.file_widget, self.rigging_component_widget):
+            widget.list.itemDoubleClicked.connect(
+                lambda item, w=widget: self._file_double_clicked(w, item)
+            )
         self.launch_workspace_but.clicked.connect(self._open_workspace_triggered)
         self.save_but.clicked.connect(self._save_clicked)
         self.project_widget.create_but.clicked.connect(self._create_project_clicked)
@@ -254,29 +263,53 @@ class AssetBrowser(QtWidgets.QMainWindow):
         Regular scene layout:    <project>/assets/<asset>/work/<step>/<file>
         Workspace scene layout:  <project>/assets/<asset>/work/<step>/<variant>/<workspace>/<file>
 
-        Returns True if the scene matched the pipeline layout and columns were selected.
+        If part of the path can't be found, the selection stops at the deepest folder that can.
+        Returns True if at least the project was selected.
         """
-        parts = scene_path.parts
-        work_idx = next(
-            (i for i, p in enumerate(parts) if p == "work" and i >= 3 and parts[i - 2] == "assets"),
-            None,
-        )
-        if work_idx is None or len(parts) < work_idx + 3:
+        parts = self._pipeline_parts(scene_path)
+        if not parts:
             return False
 
-        self.project_widget.select_by_name(parts[work_idx - 3])
-        self.asset_widget.select_by_name(parts[work_idx - 1])
-        self.step_widget.select_by_name(parts[work_idx + 1])
+        names = [parts[0]]
+        if len(parts) > 2 and parts[1] == "assets":
+            names.append(parts[2])
+            if len(parts) > 4 and parts[3] == "work":
+                names.extend(parts[4:])
 
-        in_workspace = len(parts) >= work_idx + 5
-        if in_workspace:
-            self.variant_widget.select_by_name(parts[work_idx + 2])
-            self.workspace_widget.select_by_name(parts[work_idx + 3])
-            self.rigging_component_widget.select_by_name(scene_path.name)
+        widgets = [self.project_widget, self.asset_widget, self.step_widget]
+        if len(names) == 4:
+            widgets.append(self.file_widget)
         else:
-            self.file_widget.select_by_name(scene_path.name)
+            widgets += [self.variant_widget, self.workspace_widget, self.rigging_component_widget]
 
-        return True
+        return self._select_chain(zip(widgets, names)) > 0
+
+    def _pipeline_parts(self, scene_path: Path) -> tuple:
+        """Return the scene path's parts from the project folder down, or () if not in one."""
+        try:
+            return scene_path.relative_to(self.project_widget.path).parts
+        except ValueError:
+            pass
+
+        # The project root may be reached through another drive or mount.
+        parts = scene_path.parts
+        for i in range(1, len(parts) - 2):
+            if parts[i] == "assets" and parts[i + 2] == "work":
+                return parts[i - 1 :]
+        return ()
+
+    @staticmethod
+    def _select_chain(pairs) -> int:
+        """Select ``(widget, name)`` pairs in order, stopping at the first that isn't found.
+
+        Each selection cascades and populates the next column. Returns how many were selected.
+        """
+        count = 0
+        for widget, name in pairs:
+            if not name or not widget.select_by_name(name):
+                break
+            count += 1
+        return count
 
     # ------- Session persistence (restore last location when no scene is open) -------
 
@@ -291,19 +324,25 @@ class AssetBrowser(QtWidgets.QMainWindow):
     )
 
     def _save_session_state(self):
-        state = {key: getattr(self, attr).get_selected() for key, attr in self._SESSION_WIDGETS}
-        save_session_state(state)
+        save_session_state(self._get_selection_state())
 
     def _restore_session_state(self):
-        state = load_session_state()
-        if not state:
-            return
+        self._apply_selection_state(load_session_state())
 
-        # Select column-by-column; each selection cascades and populates the next.
-        for key, attr in self._SESSION_WIDGETS:
-            name = state.get(key)
-            if name:
-                getattr(self, attr).select_by_name(name)
+    def _get_selection_state(self) -> dict:
+        return {key: getattr(self, attr).get_selected() for key, attr in self._SESSION_WIDGETS}
+
+    def _apply_selection_state(self, state: dict):
+        """Select the columns named in ``state``, as deep as they still exist."""
+
+        def select(*keys):
+            widgets = dict(self._SESSION_WIDGETS)
+            pairs = [(getattr(self, widgets[key]), state.get(key)) for key in keys]
+            return self._select_chain(pairs) == len(pairs)
+
+        if select("project", "asset", "step"):
+            select("file")
+            select("variant", "workspace", "rigging_component")
 
     def closeEvent(self, event):
         self._save_session_state()
@@ -326,33 +365,53 @@ class AssetBrowser(QtWidgets.QMainWindow):
     # ------- Cascade helper -------
 
     def _cascade(self, source_widget, downstream_widgets, subfolder: str = "") -> Path | None:
-        """Clears downstream lists, validates the source selection, returns the resulting path.
+        """Resets downstream lists, validates the source selection, returns the resulting path.
 
-        Returns None if there is no selection or the resulting path doesn't exist.
+        Returns None if there is no selection or the resulting path doesn't exist. Either way
+        ``selected_path`` moves to the deepest folder found, never staying on an old selection.
         """
         for w in downstream_widgets:
-            w.list.clear()
+            w.reset()
 
         selected = source_widget.get_selected()
         if not selected:
+            if source_widget.path:
+                self.selected_path = source_widget.path
             return None
 
-        path = source_widget.path / selected
-        if subfolder:
-            path = path / subfolder
-
+        folder = source_widget.path / selected
+        path = folder / subfolder
         if not path.exists():
+            self.selected_path = folder if folder.exists() else source_widget.path
             return None
 
         self.selected_path = path
         return path
+
+    def _refresh_columns(self, handler):
+        """Re-read the columns below a clicked item, keeping what is selected in them.
+
+        Clicking an already selected item must not lose the selection further down.
+        """
+        state = self._get_selection_state()
+        handler()
+        clicked_path = self.selected_path
+        self._apply_selection_state(state)
+        self.selected_path = clicked_path
 
     # ------- Column cascade handlers -------
 
     def _project_clicked(self):
         path = self._cascade(
             self.project_widget,
-            [self.asset_widget, self.step_widget, self.file_widget],
+            [
+                self.asset_widget,
+                self.step_widget,
+                self.file_widget,
+                self.variant_widget,
+                self.workspace_widget,
+                self.rigging_component_widget,
+            ],
             subfolder="assets",
         )
         if path is None:
@@ -459,7 +518,13 @@ class AssetBrowser(QtWidgets.QMainWindow):
         old_step = self.step_widget.get_selected()
         path = self._cascade(
             self.asset_widget,
-            [self.step_widget, self.file_widget],
+            [
+                self.step_widget,
+                self.file_widget,
+                self.variant_widget,
+                self.workspace_widget,
+                self.rigging_component_widget,
+            ],
             subfolder="work",
         )
         if path is None:
@@ -515,6 +580,8 @@ class AssetBrowser(QtWidgets.QMainWindow):
 
         self.selected_path = self.file_widget.path / selected_file
         work_file = WorkFile.from_file_path(self.selected_path)
+        if not work_file:  # not named to the pipeline convention
+            return
 
         self.variant_le.line_edit.setText(work_file.var)
         self.user_le.line_edit.setText(current_user())
@@ -527,7 +594,8 @@ class AssetBrowser(QtWidgets.QMainWindow):
         if selected_file:
             self.selected_path = self.rigging_component_widget.path / selected_file
 
-    def _file_double_clicked(self):
+    def _file_double_clicked(self, widget, item):
+        self.selected_path = widget.path / item.name
         self._open_scene(self.selected_path)
 
     # ------- Menu actions -------
@@ -636,6 +704,9 @@ class AssetBrowser(QtWidgets.QMainWindow):
         if not self._require_maya("Save"):
             return
         cwd = self.file_widget.path
+        if not cwd:
+            self._info("Save", "Select a step first.")
+            return
         file = "{p}_{a}_{v}_{s}_{u}_{pt}.v{mv:03d}_{sv:02d}.ma".format(
             p=self.project_widget.get_selected(),
             a=self.asset_widget.get_selected(),
